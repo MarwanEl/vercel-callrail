@@ -1,15 +1,25 @@
-import { main as callMain } from '../../callrail_qualify_latest_call.mjs';
-import { main as recordingMain } from '../../callrail_qualify_latest_call_recording_transcribe.mjs';
-import { main as formMain } from '../../callrail_qualify_latest_form_submission.mjs';
+import { main as recordingMain } from '../../cron-scripts/callrail_qualify_latest_call_recording_transcribe.mjs';
+import { main as formMain } from '../../cron-scripts/callrail_qualify_latest_form_submission.mjs';
 
 function isLAWindow() {
-  const la = new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' });
-  const hour = new Date(la).getHours();
-  return hour >= 0 && hour < 6;
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles',
+    hour: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date());
+  const hour = Number(parts.find((part) => part.type === 'hour')?.value);
+  return hour === 1;
 }
 
-function dateStr(d) {
-  return d.toISOString().slice(0, 10);
+function laDateStr(date) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  const value = (type) => parts.find((part) => part.type === type)?.value;
+  return `${value('year')}-${value('month')}-${value('day')}`;
 }
 
 function captureConsole(fn) {
@@ -24,8 +34,10 @@ function captureConsole(fn) {
 
 function parseBatchLine(lines) {
   for (const line of lines) {
-    const m = line.match(/Batch complete\.\s*Processed=(\d+),\s*Skipped=(\d+),\s*TotalSeen=(\d+)/);
-    if (m) return { processed: +m[1], skipped: +m[2], totalSeen: +m[3] };
+    const m = line.match(
+      /Batch complete\.\s*Processed=(\d+),\s*Skipped=(\d+)(?:,\s*Failed=(\d+))?,\s*TotalSeen=(\d+)/
+    );
+    if (m) return { processed: +m[1], skipped: +m[2], failed: +(m[3] || 0), totalSeen: +m[4] };
   }
   // Check for single-call processing or no-target messages
   const hasNoTarget = lines.some(l => /no .*(calls?|form).* found|nothing to process/i.test(l));
@@ -34,6 +46,23 @@ function parseBatchLine(lines) {
   const hasProcessed = lines.some(l => /Update complete|classification|Decision:/i.test(l));
   if (hasProcessed) return { processed: 1, skipped: 0, totalSeen: 1 };
   return { processed: 0, skipped: 0, totalSeen: 0 };
+}
+
+async function runScript(main, scriptName, args) {
+  const originalArgv = process.argv;
+  const { lines, restore } = captureConsole();
+  try {
+    process.argv = ['node', scriptName, ...args];
+    await main();
+    return { ok: true, script: scriptName, ...parseBatchLine(lines) };
+  } catch (error) {
+    const message = String(error?.message || error);
+    console.error(`[cron] ${scriptName} failed: ${message}`);
+    return { ok: false, script: scriptName, error: message };
+  } finally {
+    restore();
+    process.argv = originalArgv;
+  }
 }
 
 export default async function handler(req, res) {
@@ -56,63 +85,40 @@ export default async function handler(req, res) {
     return res.status(500).json({ error: 'CALLRAIL_ACCOUNT_IDS not configured' });
   }
 
-  const transcribeSet = new Set(
-    (process.env.CALLRAIL_TRANSCRIBE_ACCOUNT_IDS || '').split(',').map(s => s.trim()).filter(Boolean)
-  );
-
   const now = new Date();
   const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
   const dateFromQ = typeof req.query.from === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.from) ? req.query.from : null;
   const dateToQ = typeof req.query.to === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.to) ? req.query.to : null;
-  const dateTo = dateToQ || dateStr(now);
-  const dateFrom = dateFromQ || dateStr(sevenDaysAgo);
+  const dateTo = dateToQ || laDateStr(now);
+  const dateFrom = dateFromQ || laDateStr(sevenDaysAgo);
+  if (dateFrom > dateTo) {
+    return res.status(400).json({ error: '`from` must be on or before `to`' });
+  }
 
   const results = [];
 
   for (const accountId of accountIds) {
     const accountResult = { accountId, calls: null, forms: null };
+    console.log(`[cron] account ${accountId} start`, { dateFrom, dateTo });
 
     // --- Calls ---
-    try {
-      const useRecording = transcribeSet.has(accountId);
-      const callArgv = ['--apply', '--process-all', '--account-id', accountId, '--date-from', dateFrom, '--date-to', dateTo];
-      const originalArgv = process.argv;
-      const { lines, restore } = captureConsole();
-
-      if (useRecording) {
-        process.argv = ['node', 'callrail_qualify_latest_call_recording_transcribe.mjs', ...callArgv];
-        await recordingMain();
-      } else {
-        process.argv = ['node', 'callrail_qualify_latest_call.mjs', ...callArgv];
-        await callMain();
-      }
-
-      restore();
-      process.argv = originalArgv;
-      const counts = parseBatchLine(lines);
-      accountResult.calls = { ok: true, script: useRecording ? 'recording-transcribe' : 'call', ...counts };
-    } catch (error) {
-      accountResult.calls = { ok: false, error: error.message };
-    }
+    const callArgv = ['--apply', '--process-all', '--account-id', accountId, '--date-from', dateFrom, '--date-to', dateTo];
+    accountResult.calls = await runScript(
+      recordingMain,
+      'callrail_qualify_latest_call_recording_transcribe.mjs',
+      callArgv,
+    );
 
     // --- Forms ---
-    try {
-      const formArgv = ['--apply', '--process-all', '--account-id', accountId, '--date-from', dateFrom, '--date-to', dateTo];
-      const originalArgv = process.argv;
-      const { lines, restore } = captureConsole();
-      process.argv = ['node', 'callrail_qualify_latest_form_submission.mjs', ...formArgv];
-
-      await formMain();
-
-      restore();
-      process.argv = originalArgv;
-      const counts = parseBatchLine(lines);
-      accountResult.forms = { ok: true, ...counts };
-    } catch (error) {
-      accountResult.forms = { ok: false, error: error.message };
-    }
+    const formArgv = ['--apply', '--process-all', '--account-id', accountId, '--date-from', dateFrom, '--date-to', dateTo];
+    accountResult.forms = await runScript(
+      formMain,
+      'callrail_qualify_latest_form_submission.mjs',
+      formArgv,
+    );
 
     results.push(accountResult);
+    console.log(`[cron] account ${accountId} complete`, accountResult);
   }
 
   const hasErrors = results.some(r => !r.calls?.ok || !r.forms?.ok);

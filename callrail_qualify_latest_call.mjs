@@ -767,6 +767,7 @@ async function ensureWorkflowTagsExist(config, companyId) {
   if (config._ensuredTagCompanies.has(cid)) return;
 
   const existingLower = new Set();
+  const nameMap = new Map();
   let page = 1;
   let totalPages = 1;
   while (page <= totalPages) {
@@ -776,7 +777,11 @@ async function ensureWorkflowTagsExist(config, companyId) {
     for (const tag of tags) {
       if (String(tag?.company_id || '') !== cid) continue;
       const name = String(tag?.name || '').trim();
-      if (name) existingLower.add(name.toLowerCase());
+      if (name) {
+        const key = name.toLowerCase();
+        existingLower.add(key);
+        if (!nameMap.has(key)) nameMap.set(key, name);
+      }
     }
     page += 1;
   }
@@ -790,18 +795,43 @@ async function ensureWorkflowTagsExist(config, companyId) {
         body: { name, company_id: cid },
       });
       existingLower.add(key);
+      nameMap.set(key, name);
       console.log(`Created missing tag "${name}" for company ${cid}.`);
     } catch (error) {
       const msg = String(error?.message || '');
       if (msg.includes('Name has already been taken') || msg.includes('agency-level tag')) {
         existingLower.add(key);
+        if (!nameMap.has(key)) nameMap.set(key, name);
         continue;
       }
       throw error;
     }
   }
 
+  if (!config._companyTagNameMap) {
+    config._companyTagNameMap = new Map();
+  }
+  config._companyTagNameMap.set(cid, nameMap);
   config._ensuredTagCompanies.add(cid);
+}
+
+function normalizePayloadTagNamesForCompany(config, companyId, payload) {
+  if (!payload || !Array.isArray(payload.tags) || payload.tags.length === 0) return payload;
+  const cid = String(companyId || '').trim();
+  const map = config?._companyTagNameMap?.get(cid);
+  if (!map) return payload;
+  const tags = [];
+  const seen = new Set();
+  for (const tag of payload.tags) {
+    const raw = String(tag || '').trim();
+    if (!raw) continue;
+    const resolved = map.get(raw.toLowerCase()) || raw;
+    const key = resolved.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tags.push(resolved);
+  }
+  return { ...payload, tags };
 }
 
 function buildCallListParams({
@@ -1450,15 +1480,22 @@ async function processSingleCall(config, call) {
     return { status: 'processed', decision: classification.decision };
   }
 
-  await ensureWorkflowTagsExist(config, config.companyId || call.company_id);
+  const companyIdForUpdate = config.companyId || call.company_id;
+  await ensureWorkflowTagsExist(config, companyIdForUpdate);
+  const payloadForUpdate = normalizePayloadTagNamesForCompany(config, companyIdForUpdate, payload);
 
   console.log(`Updating call ${call.id} in CallRail...`);
-  await applyUpdate(config, call.id, payload);
+  await applyUpdate(config, call.id, payloadForUpdate);
 
   if (classification.decision === 'qualified' && duplicateBackfillCandidates.length > 0) {
     for (const dupCall of duplicateBackfillCandidates) {
       console.log(`Tagging older duplicate call ${dupCall.id}...`);
-      await applyUpdate(config, dupCall.id, buildDuplicateBackfillPayload(call));
+      const dupPayload = normalizePayloadTagNamesForCompany(
+        config,
+        config.companyId || dupCall.company_id || call.company_id,
+        buildDuplicateBackfillPayload(call)
+      );
+      await applyUpdate(config, dupCall.id, dupPayload);
     }
   }
   console.log('Update complete.');
